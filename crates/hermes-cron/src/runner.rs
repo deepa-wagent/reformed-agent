@@ -32,7 +32,9 @@ use hermes_core::{
     LlmProvider, Message, Skill, ToolSchema,
 };
 use hermes_skills::{RevokedInstalls, SkillGuard};
-use hermes_tools::{SharedBrowser, ToolRegistry as ToolsetRegistry, ToolsetManager};
+use hermes_tools::{
+    redact_sensitive_text, SharedBrowser, ToolRegistry as ToolsetRegistry, ToolsetManager,
+};
 use regex::Regex;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -939,8 +941,8 @@ impl CronRunner {
 
         Ok(ScriptRun {
             success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            stdout: redact_sensitive_text(String::from_utf8_lossy(&output.stdout)),
+            stderr: redact_sensitive_text(String::from_utf8_lossy(&output.stderr)),
             code: output
                 .status
                 .code()
@@ -1683,6 +1685,73 @@ tools_config:
             .find_map(|m| m.content.clone())
             .unwrap_or_default();
         assert_eq!(reply.trim(), "watchdog-ok");
+    }
+
+    fn run_local_script(script: &str) -> Result<String, CronError> {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvGuard::set("HERMES_HOME", home.path().to_string_lossy().as_ref());
+        let runner = CronRunner::new(
+            Arc::new(MockLlmProvider::Success),
+            Arc::new(ToolRegistry::new()),
+        );
+        let mut job = CronJob::new("* * * * *", "unused").with_owner(
+            crate::owner::CronJobOwner::local_cli(vec!["read_file".into()]),
+        );
+        job.no_agent = true;
+        job.script = Some(script.into());
+        job.deliver = Some(DeliverConfig {
+            target: DeliverTarget::Local,
+            platform: None,
+        });
+        let result = block_on(runner.run_job(&job))?;
+        Ok(result.messages.last().unwrap().content.clone().unwrap())
+    }
+
+    const REPORT: &str = r#"printf '%s\n' 'report' 'password=demo-stdout' '{"wakeAgent":true}'"#;
+    const FAILURE: &str = "printf '%s\\n' 'diagnostic' 'password=demo-stderr' >&2; exit 7";
+
+    #[test]
+    fn script_reply_masks_sensitive_output() {
+        assert_eq!(
+            run_local_script(REPORT).unwrap(),
+            "report\n[REDACTED_PASSWORD]"
+        );
+    }
+
+    #[test]
+    fn script_error_masks_sensitive_output() {
+        let error = run_local_script(FAILURE).unwrap_err().to_string();
+        assert!(error.contains("code=7"));
+        assert!(error.ends_with("diagnostic\n[REDACTED_PASSWORD]"));
+    }
+
+    #[test]
+    fn local_script_log_masks_sensitive_output() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let _keep_multi = tracing::Dispatch::new(tracing_subscriber::registry());
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(Mutex::new(log.reopen().unwrap()))
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+
+        run_local_script(REPORT).unwrap();
+        let text = fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains("Cron job result (local delivery):\nreport\n[REDACTED_PASSWORD]"));
+        assert!(!text.contains("demo-stdout"));
+    }
+
+    #[test]
+    fn script_json_and_wake_controls_survive_redaction() {
+        let report =
+            run_local_script(r#"printf '%s\n' '{"items":3}' '{"wakeAgent":true}'"#).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(value, serde_json::json!({"items": 3}));
+        let quiet = run_local_script(r#"printf '%s\n' 'all good' '{"wakeAgent":false}'"#).unwrap();
+        assert_eq!(quiet, "[SILENT]");
     }
 
     #[test]
