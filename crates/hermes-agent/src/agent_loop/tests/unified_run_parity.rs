@@ -697,7 +697,7 @@ fn desktop_image_intent_still_checks_the_requested_file() {
 
 #[test]
 fn desktop_image_intent_preserves_user_text_and_memory() {
-    let words = "Please check\n\n[Image attached at: src/main.rs]";
+    let words = "Please check\n\n[Image attached at: src/main.rs]\n写真";
     let plain = [Message::user(words)];
     assert_eq!(latest_user_content(&plain).as_deref(), Some(words));
     let messages = [Message::user(desktop_image_prompt(words))];

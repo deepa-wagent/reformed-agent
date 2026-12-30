@@ -45,8 +45,8 @@ fn latest_prompt_text(
         .join("\n");
     if matches!(markers, ImageMarkers::Omit) {
         let _ = STAGED_IMAGE_MARKERS.try_with(|suffix| {
-            if let Some(request) = words.strip_suffix(suffix.as_str()) {
-                words.truncate(request.len());
+            if let Some(end) = words.strip_suffix(suffix.as_str()).map(str::len) {
+                crate::budget::truncate_utf8(&mut words, end);
             }
         });
     }
