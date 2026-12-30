@@ -642,11 +642,11 @@ fn checked_requests(provider: &ScriptedDualProvider) -> usize {
     requests.len()
 }
 
+const DESKTOP_MARKERS: &str = "\n\n[Image attached at: /tmp/photos/upload_a.png]\n\
+    [Image attached at: C:\\Pictures here\\upload_b.png]";
+
 fn desktop_image_prompt(words: &str) -> String {
-    let text = format!(
-        "{words}\n\n[Image attached at: /tmp/photos/upload_a.png]\n\
-         [Image attached at: C:\\Pictures here\\upload_b.png]"
-    );
+    let text = format!("{words}{DESKTOP_MARKERS}");
     let image = serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}});
     let parts = serde_json::json!([{"type": "text", "text": text}, image, image]);
     format!("__hermes_acp_parts_json__:{parts}")
@@ -661,8 +661,8 @@ async fn desktop_image_intent_sends_one_request_with_both_images() {
         3
     ]));
     let (agent, _tmp) = make_agent(provider.clone(), true);
-    let result = agent
-        .run_stream(vec![Message::user(&prompt)], None, Some(Box::new(|_| {})))
+    let run = agent.run_stream(vec![Message::user(&prompt)], None, Some(Box::new(|_| {})));
+    let result = AgentLoop::with_staged_image_markers(DESKTOP_MARKERS.into(), run)
         .await
         .expect("image turn");
     let requests = provider.requests.lock().expect("recorded requests");
@@ -683,14 +683,16 @@ async fn desktop_image_intent_sends_one_request_with_both_images() {
 #[test]
 fn desktop_image_intent_still_checks_the_requested_file() {
     let messages = [Message::user(desktop_image_prompt("Check src/main.rs"))];
-    assert!(
-        finalizer_task_focus_requires_retry(&messages, "It is a lighthouse.", 0),
-        "The answer ignored the requested file"
-    );
-    assert!(
-        !finalizer_task_focus_requires_retry(&messages, "I checked src/main.rs.", 0),
-        "The answer named the requested file"
-    );
+    STAGED_IMAGE_MARKERS.sync_scope(DESKTOP_MARKERS.into(), || {
+        assert!(
+            finalizer_task_focus_requires_retry(&messages, "It is a lighthouse.", 0),
+            "The answer ignored the requested file"
+        );
+        assert!(
+            !finalizer_task_focus_requires_retry(&messages, "I checked src/main.rs.", 0),
+            "The answer named the requested file"
+        );
+    });
 }
 
 #[test]
@@ -699,14 +701,32 @@ fn desktop_image_intent_preserves_user_text_and_memory() {
     let plain = [Message::user(words)];
     assert_eq!(latest_user_content(&plain).as_deref(), Some(words));
     let messages = [Message::user(desktop_image_prompt(words))];
+    STAGED_IMAGE_MARKERS.sync_scope(DESKTOP_MARKERS.into(), || {
+        assert_eq!(latest_user_content(&messages).as_deref(), Some(words));
+        assert_eq!(
+            extract_last_user_assistant(&messages).0,
+            format!("{words}{DESKTOP_MARKERS}")
+        );
+    });
+}
+
+#[test]
+fn desktop_image_intent_keeps_typed_upload_names() {
+    let words = "Please check this file\n\n[Image attached at: src/upload_notes.rs]";
+    let parts = serde_json::json!([
+        {"type": "text", "text": words},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+    ]);
+    let messages = [Message::user(format!("__hermes_acp_parts_json__:{parts}"))];
     assert_eq!(latest_user_content(&messages).as_deref(), Some(words));
-    assert_eq!(
-        extract_last_user_assistant(&messages).0,
-        format!(
-            "{words}\n\n[Image attached at: /tmp/photos/upload_a.png]\n\
-             [Image attached at: C:\\Pictures here\\upload_b.png]"
-        )
-    );
+    STAGED_IMAGE_MARKERS.sync_scope(DESKTOP_MARKERS.into(), || {
+        assert_eq!(latest_user_content(&messages).as_deref(), Some(words));
+    });
+    assert!(finalizer_task_focus_requires_retry(
+        &messages,
+        "It is a lighthouse.",
+        0
+    ));
 }
 
 #[test]

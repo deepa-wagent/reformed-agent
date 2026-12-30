@@ -37,40 +37,35 @@ fn latest_prompt_text(
     let Some(parts) = crate::provider::parse_acp_multimodal_parts(content) else {
         return Some(std::borrow::Cow::Borrowed(content));
     };
-    if matches!(markers, ImageMarkers::Omit) {
-        if let Some(words) = desktop_image_words(&parts) {
-            return Some(std::borrow::Cow::Owned(words.to_owned()));
-        }
-    }
-    let words = parts
+    let mut words = parts
         .iter()
         .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
         .filter_map(|part| part.get("text").and_then(Value::as_str))
         .collect::<Vec<_>>()
         .join("\n");
+    if matches!(markers, ImageMarkers::Omit) {
+        let _ = STAGED_IMAGE_MARKERS.try_with(|suffix| {
+            if let Some(request) = words.strip_suffix(suffix.as_str()) {
+                words.truncate(request.len());
+            }
+        });
+    }
     Some(std::borrow::Cow::Owned(words))
 }
 
-/// The desktop gateway appends one marker per image after a blank line.
-/// An earlier lookalike in the user's own words still counts.
-fn desktop_image_words(parts: &[Value]) -> Option<&str> {
-    let (text, images) = parts.split_first()?;
-    if text["type"] != "text" || images.is_empty() {
-        return None;
+tokio::task_local! {
+    static STAGED_IMAGE_MARKERS: String;
+}
+
+impl AgentLoop {
+    /// Exclude the exact suffix the desktop added to this turn from intent checks.
+    /// The model, transcript and memory still receive the full prompt.
+    pub async fn with_staged_image_markers<F: std::future::Future>(
+        markers: String,
+        turn: F,
+    ) -> F::Output {
+        STAGED_IMAGE_MARKERS.scope(markers, turn).await
     }
-    let (words, suffix) = text["text"].as_str()?.rsplit_once("\n\n")?;
-    let mut lines = suffix.split('\n');
-    for image in images {
-        let path = lines
-            .next()?
-            .strip_prefix("[Image attached at: ")?
-            .strip_suffix(']')?;
-        let file = path.rsplit(['/', '\\']).next()?;
-        if image["type"] != "image_url" || !file.starts_with("upload_") {
-            return None;
-        }
-    }
-    lines.next().is_none().then_some(words)
 }
 
 fn extract_session_objective(messages: &[Message]) -> Option<String> {

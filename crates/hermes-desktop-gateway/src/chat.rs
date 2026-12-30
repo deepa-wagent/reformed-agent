@@ -1653,11 +1653,13 @@ impl Turn {
             .or_else(|| self.chat.model().map(str::to_string))
             .ok_or("no model is configured: run `reformed model`")?;
         let sent_images = !images.is_empty();
+        let marker_start = text.len();
         let text = if sent_images {
             with_markers(text, &images)
         } else {
             text
         };
+        let markers = sent_images.then(|| text[marker_start..].to_owned());
         let id = self.id.clone();
         let mut transcript = self
             .chat
@@ -1687,7 +1689,11 @@ impl Turn {
         let answered = match prompt_recovery::model_content(ready, text, images).await {
             Ok(content) => {
                 messages.push(Message::user(content));
-                self.run_agent(&model, messages, session).await
+                let run = self.run_agent(&model, messages, session);
+                match markers {
+                    Some(suffix) => AgentLoop::with_staged_image_markers(suffix, run).await,
+                    None => run.await,
+                }
             }
             Err(error) => Err(error),
         };
