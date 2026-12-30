@@ -3,7 +3,7 @@
 
 /// Extract the last user and assistant content from a message slice for memory sync.
 fn extract_last_user_assistant(messages: &[Message]) -> (String, String) {
-    let user = latest_user_content(messages)
+    let user = latest_prompt_text(messages, ImageMarkers::Keep)
         .map(std::borrow::Cow::into_owned)
         .unwrap_or_default();
     let assistant = messages
@@ -15,25 +15,62 @@ fn extract_last_user_assistant(messages: &[Message]) -> (String, String) {
     (user, assistant)
 }
 
-/// The latest user message's words. A message an ACP client sent with an
-/// image holds its parts as prefixed JSON; only their text is the user's.
+/// Guards should judge the request without asking the reply to name staged images.
 fn latest_user_content(messages: &[Message]) -> Option<std::borrow::Cow<'_, str>> {
+    latest_prompt_text(messages, ImageMarkers::Omit)
+}
+
+enum ImageMarkers {
+    Keep,
+    Omit,
+}
+
+fn latest_prompt_text(
+    messages: &[Message],
+    markers: ImageMarkers,
+) -> Option<std::borrow::Cow<'_, str>> {
     let content = messages
         .iter()
         .rev()
         .find(|m| matches!(m.role, hermes_core::MessageRole::User))
         .and_then(|m| m.content.as_deref())?;
-    Some(match crate::provider::parse_acp_multimodal_parts(content) {
-        Some(parts) => std::borrow::Cow::Owned(
-            parts
-                .iter()
-                .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        None => std::borrow::Cow::Borrowed(content),
-    })
+    let Some(parts) = crate::provider::parse_acp_multimodal_parts(content) else {
+        return Some(std::borrow::Cow::Borrowed(content));
+    };
+    if matches!(markers, ImageMarkers::Omit) {
+        if let Some(words) = desktop_image_words(&parts) {
+            return Some(std::borrow::Cow::Owned(words.to_owned()));
+        }
+    }
+    let words = parts
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(std::borrow::Cow::Owned(words))
+}
+
+/// The desktop gateway appends one marker per image after a blank line.
+/// An earlier lookalike in the user's own words still counts.
+fn desktop_image_words(parts: &[Value]) -> Option<&str> {
+    let (text, images) = parts.split_first()?;
+    if text["type"] != "text" || images.is_empty() {
+        return None;
+    }
+    let (words, suffix) = text["text"].as_str()?.rsplit_once("\n\n")?;
+    let mut lines = suffix.split('\n');
+    for image in images {
+        let path = lines
+            .next()?
+            .strip_prefix("[Image attached at: ")?
+            .strip_suffix(']')?;
+        let file = path.rsplit(['/', '\\']).next()?;
+        if image["type"] != "image_url" || !file.starts_with("upload_") {
+            return None;
+        }
+    }
+    lines.next().is_none().then_some(words)
 }
 
 fn extract_session_objective(messages: &[Message]) -> Option<String> {
