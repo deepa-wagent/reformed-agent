@@ -570,6 +570,8 @@ type InboxAckHook = dyn Fn(&crate::inbox::InboxItem) -> Result<(), CronError> + 
 pub struct CronRunner {
     /// LLM provider for agent completions.
     llm_provider: Arc<dyn LlmProvider>,
+    /// The model selected when the provider was built.
+    default_model: Option<String>,
     /// The cloud rule that `llm_provider` was built under.
     provider_rule: CloudEscalationPolicy,
     /// Tool registry providing available tools.
@@ -587,12 +589,19 @@ impl CronRunner {
     pub fn new(llm_provider: Arc<dyn LlmProvider>, tool_registry: Arc<ToolRegistry>) -> Self {
         Self {
             llm_provider,
+            default_model: None,
             provider_rule: CloudEscalationPolicy::Allow,
             tool_registry,
             run_tools: None,
             inbox_config: None,
             inbox_ack: None,
         }
+    }
+
+    /// Use the provider's selected model unless the job names its own.
+    pub fn with_default_model(mut self, model: String) -> Self {
+        self.default_model = Some(model);
+        self
     }
 
     /// Records the cloud rule that the provider was built under. Without this, a job that finds the
@@ -786,10 +795,14 @@ impl CronRunner {
         // workdir intentionally re-enables workspace context for that directory.
         config.skip_context_files = workdir.is_none();
         config.code_index_enabled = workdir.is_some();
-        if let Some(ref model_cfg) = job.model {
-            if let Some(ref model) = model_cfg.model {
-                config.model = model.clone();
-            }
+        if let Some(model) = job
+            .model
+            .as_ref()
+            .and_then(|config| config.model.as_ref())
+            .filter(|model| !model.trim().is_empty())
+            .or(self.default_model.as_ref())
+        {
+            config.model.clone_from(model);
         }
         // System prompt includes safety notice that cron tools are unavailable
         config.system_prompt = Some(format!(
@@ -1508,6 +1521,43 @@ tools_config:
     }
 
     #[test]
+    fn a_job_without_a_model_asks_for_the_configured_model() {
+        let _lock = crate::test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join("config.yaml"),
+            "model: anthropic:claude-opus-5-6\n",
+        )
+        .unwrap();
+        let _home = EnvGuard::set("HERMES_HOME", home.path().to_string_lossy().as_ref());
+        let seen = Arc::new(Mutex::new(None));
+        let runner = CronRunner::new(
+            Arc::new(MockLlmProvider::CaptureModel(seen.clone())),
+            Arc::new(ToolRegistry::new()),
+        )
+        .with_default_model(load_config(None).unwrap().model.unwrap());
+        let job = CronJob::new("0 9 * * *", "cron prompt").with_owner(
+            crate::owner::CronJobOwner::local_cli(vec!["read_file".into()]),
+        );
+
+        let mut own_model = job.clone();
+        own_model.model = Some(crate::ModelConfig {
+            model: Some("claude-haiku-5-5".into()),
+            provider: None,
+        });
+        block_on(runner.run_job(&own_model)).expect("run with its own model");
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("claude-haiku-5-5"));
+
+        own_model.model.as_mut().unwrap().model = Some("  ".into());
+        block_on(runner.run_job(&own_model)).expect("blank model");
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("claude-opus-5-6"));
+
+        block_on(runner.run_job(&job)).expect("run");
+
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("claude-opus-5-6"));
+    }
+
+    #[test]
     fn each_run_has_its_own_browser_closed_when_the_run_ends() {
         let _lock = crate::test_env_lock();
         let home = tempfile::tempdir().unwrap();
@@ -1964,6 +2014,7 @@ tools_config:
     pub(crate) enum MockLlmProvider {
         Success,
         CaptureMessages(Arc<Mutex<Vec<Message>>>),
+        CaptureModel(Arc<Mutex<Option<String>>>),
         Error,
         Panic,
     }
@@ -1976,13 +2027,17 @@ tools_config:
             _tools: &[hermes_core::ToolSchema],
             _max_tokens: Option<u32>,
             _temperature: Option<f64>,
-            _model: Option<&str>,
+            model: Option<&str>,
             _extra_body: Option<&serde_json::Value>,
         ) -> Result<hermes_core::LlmResponse, hermes_core::AgentError> {
             let reply = match self {
                 Self::Success => "done",
                 Self::CaptureMessages(seen) => {
                     *seen.lock().expect("seen messages lock") = messages.to_vec();
+                    "cron done"
+                }
+                Self::CaptureModel(seen) => {
+                    *seen.lock().expect("seen model lock") = model.map(str::to_owned);
                     "cron done"
                 }
                 Self::Error => {

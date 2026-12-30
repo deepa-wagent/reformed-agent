@@ -53,6 +53,7 @@ fn build_gateway_cron_scheduler(
     let cron_llm = build_provider(config, &default_model);
     let cron_runner = Arc::new(
         build_cron_runner_for_registry(config, cron_llm, tool_registry)
+            .with_default_model(default_model)
             .with_inbox_config(inbox_config),
     );
     (cron_dir, CronScheduler::new(cron_persistence, cron_runner))
