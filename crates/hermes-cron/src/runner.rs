@@ -873,8 +873,7 @@ impl CronRunner {
 
         let workdir = resolve_job_workdir(job)?;
         let run = self.execute_script(job, script, workdir.as_deref()).await?;
-        let control = parse_script_control(&run.stdout);
-        let cleaned_stdout = trim_script_output(&control.stripped_output);
+        let cleaned_stdout = trim_script_output(&run.stdout);
         let cleaned_stderr = trim_script_output(&run.stderr);
 
         if !run.success {
@@ -884,8 +883,7 @@ impl CronRunner {
             )));
         }
 
-        let should_silence = control.wake_agent == Some(false) || cleaned_stdout.trim().is_empty();
-        let final_text = if should_silence {
+        let final_text = if cleaned_stdout.is_empty() {
             "[SILENT]".to_string()
         } else {
             cleaned_stdout
@@ -939,9 +937,17 @@ impl CronRunner {
                 ))
             })??;
 
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // Masking a long number can invalidate the JSON that controls delivery.
+        let control = job.no_agent.then(|| parse_script_control(&stdout));
+        let visible = match &control {
+            Some(control) if control.wake_agent == Some(false) => "",
+            Some(control) => control.stripped_output.as_str(),
+            None => stdout.as_ref(),
+        };
         Ok(ScriptRun {
             success: output.status.success(),
-            stdout: redact_sensitive_text(String::from_utf8_lossy(&output.stdout)),
+            stdout: redact_sensitive_text(visible),
             stderr: redact_sensitive_text(String::from_utf8_lossy(&output.stderr)),
             code: output
                 .status
@@ -1755,6 +1761,15 @@ tools_config:
     }
 
     #[test]
+    fn script_controls_accept_numeric_metadata() {
+        for (flag, expected) in [(false, "[SILENT]"), (true, "report")] {
+            let script =
+                format!(r#"printf '%s\n' 'report' '{{"wakeAgent":{flag},"batch":1234567890}}'"#);
+            assert_eq!(run_local_script(&script).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn test_scripts_without_a_configured_shell_use_the_platform_shell() {
         let _lock = crate::test_env_lock();
         let _shell = EnvGuard::remove("HERMES_CRON_SCRIPT_SHELL");
@@ -1977,16 +1992,23 @@ tools_config:
     #[test]
     fn test_agent_script_mode_injects_output_into_prompt() {
         let _lock = crate::test_env_lock();
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let runner = CronRunner::new(
-            Arc::new(MockLlmProvider::Success),
+            Arc::new(MockLlmProvider::CaptureMessages(Arc::clone(&seen))),
             Arc::new(ToolRegistry::new()),
         );
         let mut job = CronJob::new("* * * * *", "Report status.").with_owner(
             crate::owner::CronJobOwner::local_cli(vec!["read_file".into()]),
         );
-        job.script = Some("echo script-data".to_string());
+        job.script = Some(REPORT.into());
 
         let result = block_on(runner.run_job(&job)).expect("agent result");
+        let expected =
+            "## Script Output\nreport\n[REDACTED_PASSWORD]\n{\"wakeAgent\":true}\n\nReport status.";
+        let messages = seen.lock().expect("model input");
+        assert!(messages
+            .iter()
+            .any(|m| m.content.as_deref() == Some(expected)));
         let reply = result
             .messages
             .iter()
