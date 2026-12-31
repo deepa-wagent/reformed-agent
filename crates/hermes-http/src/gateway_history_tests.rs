@@ -346,12 +346,16 @@ async fn prompts_across_turns(command: Option<&str>) -> (String, String) {
     let policy = hermes_config::SessionResetPolicy::None;
     let (gateway, _) = fixture_gateway(home.path(), &policy, &Requests::default()).await;
     let soul = home.path().join("SOUL.md");
-    std::fs::write(&soul, "Original fixture instructions").unwrap();
+    tokio::fs::write(&soul, "Original fixture instructions")
+        .await
+        .unwrap();
     say(&gateway, "first question").await.unwrap();
     let first = store.get_system_prompt(CHAT).unwrap().unwrap();
     assert!(first.contains("Original fixture instructions"));
 
-    std::fs::write(&soul, "Updated fixture instructions").unwrap();
+    tokio::fs::write(&soul, "Updated fixture instructions")
+        .await
+        .unwrap();
     if let Some(command) = command {
         say(&gateway, command).await.unwrap();
     }
