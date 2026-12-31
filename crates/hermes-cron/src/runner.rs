@@ -124,24 +124,51 @@ impl Drop for EnvVarGuard {
 }
 
 fn redact_script_output(text: &str) -> String {
-    let masked = redact_sensitive_text(text);
-    if masked == text || serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
-        return masked;
+    if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
+        return redact_sensitive_text(text);
     }
 
-    // A mask can replace a JSON number. Skip strings that already contain the mask.
-    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#""(?:\\.|[^"\\])*"|[-+0-9.eE]*(?:\[REDACTED(?:_[A-Z]+)*\][-+0-9.eE]*)+"#)
-            .expect("valid JSON string or masked number")
+    // Keep each field name with its value for the credential policy. A URL mask
+    // must stop at the end of the string, and a masked number needs quotes.
+    static SCALAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"("(?:\\.|[^"\\])*"\s*:\s*)?("(?:\\.|[^"\\])*"|-?[0-9][0-9.eE+-]*|true|false|null|[\[{])"#)
+            .expect("valid JSON scalar pattern")
     });
-    TOKEN
-        .replace_all(&masked, |caps: &regex::Captures<'_>| {
-            let token = &caps[0];
-            if token.starts_with('"') {
-                token.to_owned()
-            } else {
-                format!("\"{token}\"")
+    // Reserve decoded keys, including escaped spellings, before assigning aliases.
+    let names = std::cell::LazyCell::new(|| {
+        SCALAR
+            .captures_iter(text)
+            .filter_map(|c| c.get(1))
+            .filter_map(|field| {
+                let key = field.as_str().trim_end().strip_suffix(':')?;
+                serde_json::from_str::<String>(key).ok()
+            })
+            .collect::<std::collections::HashSet<_>>()
+    });
+    // A report cannot contain more field names than bytes.
+    let mut aliases = std::iter::once("***".to_owned())
+        .chain((1..).map(|n| format!("***{n}")))
+        .take(text.len());
+    SCALAR
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            let field = caps.get(1).map_or("", |key| key.as_str());
+            let safe = redact_sensitive_text(&caps[0]);
+            if safe == caps[0] {
+                return safe;
             }
+            let Some(value) = safe.strip_prefix(field) else {
+                let name = aliases.find(|key| !names.contains(key)).expect("fresh key");
+                let value = match &caps[2] {
+                    "{" | "[" => &caps[2],
+                    _ => r#""***""#,
+                };
+                return format!(r#""{name}":{value}"#);
+            };
+            if serde_json::from_str::<serde::de::IgnoredAny>(value).is_ok() {
+                return safe;
+            }
+            let quoted = serde_json::Value::String(value.trim_matches('"').to_owned());
+            format!("{field}{quoted}")
         })
         .into_owned()
 }
@@ -1781,6 +1808,55 @@ tools_config:
         assert_eq!(value, serde_json::json!({"items": 3}));
         let quiet = run_local_script(r#"printf '%s\n' 'all good' '{"wakeAgent":false}'"#).unwrap();
         assert_eq!(quiet, "[SILENT]");
+    }
+
+    #[test]
+    fn masked_report_keys_do_not_overwrite_other_fields() {
+        let input = r#"{"***":3,"***1":4,"\u002a**2":7,"1234567890":1,
+            "2234567890":2,"3234567890":{"ok":true},"4234567890":[5]}"#;
+        let masked = redact_script_output(input);
+        let report: serde_json::Value = serde_json::from_str(&masked).unwrap();
+        assert_eq!(report.as_object().unwrap().len(), 7);
+        assert_eq!(report["***"], 3);
+        assert_eq!(report["***1"], 4);
+        assert_eq!(report["***2"], 7);
+        assert_eq!(report["***5"]["ok"], true);
+        assert_eq!(report["***6"], serde_json::json!([5]));
+        assert!(!masked.contains("234567890"));
+    }
+
+    #[test]
+    fn json_script_reports_keep_field_context() {
+        let sample = "example field";
+        let report = serde_json::json!({
+            "1234567890": "hidden", "user": {"password": sample}, "items": [3, true]
+        });
+        let masked = redact_script_output(&report.to_string());
+        let value: serde_json::Value = serde_json::from_str(&masked).unwrap();
+        assert_eq!(value["***"], "***");
+        assert_eq!(value["items"], serde_json::json!([3, true]));
+        assert!(!masked.contains(sample));
+    }
+
+    #[test]
+    fn json_script_reports_keep_fields_after_a_url() {
+        let report = r#"{"url":"https://example.com?token=demo","items":3}"#;
+        let masked = redact_script_output(report);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&masked).unwrap(),
+            serde_json::json!({"url": "https://example.com?token=***", "items": 3})
+        );
+    }
+
+    #[test]
+    fn json_script_reports_quote_a_masked_number() {
+        hermes_core::secret_values::register("test report", "58321497");
+        let report = r#"{"counts":[58321497,3],"note":"58321497"}"#;
+        let masked = redact_script_output(report);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&masked).unwrap(),
+            serde_json::json!({"counts": ["***", 3], "note": "***"})
+        );
     }
 
     #[test]
