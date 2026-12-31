@@ -123,6 +123,29 @@ impl Drop for EnvVarGuard {
     }
 }
 
+fn redact_script_output(text: &str) -> String {
+    let masked = redact_sensitive_text(text);
+    if masked == text || serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
+        return masked;
+    }
+
+    // A mask can replace a JSON number. Skip strings that already contain the mask.
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""(?:\\.|[^"\\])*"|[-+0-9.eE]*(?:\[REDACTED(?:_[A-Z]+)*\][-+0-9.eE]*)+"#)
+            .expect("valid JSON string or masked number")
+    });
+    TOKEN
+        .replace_all(&masked, |caps: &regex::Captures<'_>| {
+            let token = &caps[0];
+            if token.starts_with('"') {
+                token.to_owned()
+            } else {
+                format!("\"{token}\"")
+            }
+        })
+        .into_owned()
+}
+
 fn trim_script_output(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() <= MAX_SCRIPT_OUTPUT_CHARS {
@@ -947,8 +970,8 @@ impl CronRunner {
         };
         Ok(ScriptRun {
             success: output.status.success(),
-            stdout: redact_sensitive_text(visible),
-            stderr: redact_sensitive_text(String::from_utf8_lossy(&output.stderr)),
+            stdout: redact_script_output(visible),
+            stderr: redact_script_output(&String::from_utf8_lossy(&output.stderr)),
             code: output
                 .status
                 .code()
@@ -1758,6 +1781,23 @@ tools_config:
         assert_eq!(value, serde_json::json!({"items": 3}));
         let quiet = run_local_script(r#"printf '%s\n' 'all good' '{"wakeAgent":false}'"#).unwrap();
         assert_eq!(quiet, "[SILENT]");
+    }
+
+    #[test]
+    fn masked_script_reports_still_parse_as_json() {
+        let report = run_local_script(
+            r#"printf '%s\n' '{"batch":1234567890,"items":3,"note":"batch 1234567890"}'"#,
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "batch": "[REDACTED_PHONE]",
+                "items": 3,
+                "note": "batch [REDACTED_PHONE]"
+            })
+        );
     }
 
     #[test]
